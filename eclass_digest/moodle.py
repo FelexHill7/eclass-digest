@@ -2,12 +2,34 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
+log = logging.getLogger(__name__)
+
 # Errors that mean the token is dead and the user must run get_eclass_token.py again.
 AUTH_ERRORS = {"invalidtoken", "accessexception", "invalidlogin", "usernotfullysetup"}
+
+
+class FirewallBlocked(Exception):
+    """eClass's AWS firewall answered with a challenge page instead of letting the request through."""
+
+
+def _check_firewall(r: requests.Response) -> None:
+    # The AWS WAF challenge comes back as "202 Accepted" with an empty body, which
+    # raise_for_status() treats as success, so look for it explicitly.
+    if r.headers.get("x-amzn-waf-action") or (r.status_code == 202 and not r.content):
+        raise FirewallBlocked(
+            f"eClass's AWS firewall blocked the request (HTTP {r.status_code}, "
+            f"action: {r.headers.get('x-amzn-waf-action', 'unknown')})"
+        )
+
+
+# Waits before each retry when the firewall challenges a request; it sometimes clears.
+FIREWALL_RETRY_WAITS = (10, 30)
 
 
 class MoodleError(Exception):
@@ -42,16 +64,24 @@ class Moodle:
         self.base = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
-        self.session = requests.Session()
-        self.session.headers["User-Agent"] = "eclass-digest/1.0"
+        self.session = requests.Session()  # default User-Agent: eClass's firewall blocks custom ones
         self.user_id: int | None = None  # filled in by site_info()
 
     def call(self, function: str, **params):
         data = {"wstoken": self.token, "wsfunction": function, "moodlewsrestformat": "json"}
         data.update(_flatten(params))
-        r = self.session.post(
-            f"{self.base}/webservice/rest/server.php", data=data, timeout=self.timeout
-        )
+        for wait in (*FIREWALL_RETRY_WAITS, None):
+            r = self.session.post(
+                f"{self.base}/webservice/rest/server.php", data=data, timeout=self.timeout
+            )
+            try:
+                _check_firewall(r)
+                break
+            except FirewallBlocked as e:
+                if wait is None:
+                    raise
+                log.warning("%s; retrying in %ss", e, wait)
+                time.sleep(wait)
         r.raise_for_status()
         result = r.json()
         if isinstance(result, dict) and "exception" in result:
@@ -124,6 +154,7 @@ class Moodle:
         with self.session.get(
             fileurl, params={"token": self.token}, stream=True, timeout=self.timeout
         ) as r:
+            _check_firewall(r)
             r.raise_for_status()
             chunks, total = [], 0
             for chunk in r.iter_content(64 * 1024):

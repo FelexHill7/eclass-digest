@@ -522,3 +522,39 @@ def test_files_already_on_disk_are_adopted_without_downloading(cfg, monkeypatch,
     monkeypatch.setattr(Moodle, "download", lambda *a: pytest.fail("shouldn't download"))
     files.process_files(moodle, digest, cfg, want_text=False)
     assert files.DownloadManifest(cfg).is_current(lec, lec.files[0])
+
+
+class _Resp:
+    def __init__(self, status, body=b"", headers=None):
+        import requests
+        self.status_code, self.content = status, body
+        self.text = body.decode()
+        self.headers = requests.structures.CaseInsensitiveDict(headers or {})
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        import json
+        return json.loads(self.text)
+
+
+def test_firewall_challenge_is_retried_then_reported(monkeypatch):
+    from eclass_digest import moodle as moodle_mod
+
+    challenge = _Resp(202, headers={"x-amzn-waf-action": "challenge"})
+    ok = _Resp(200, b'{"sitename": "eClass", "userid": 1}')
+    replies = [challenge, ok]
+    m = Moodle(BASE, "x" * 32)
+    monkeypatch.setattr(moodle_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(m.session, "post", lambda *a, **k: replies.pop(0))
+    assert m.call("core_webservice_get_site_info")["sitename"] == "eClass"
+
+    monkeypatch.setattr(m.session, "post", lambda *a, **k: challenge)
+    with pytest.raises(moodle_mod.FirewallBlocked, match="firewall"):
+        m.call("core_webservice_get_site_info")
+
+
+def test_no_custom_user_agent():
+    import requests
+    assert Moodle(BASE, "x").session.headers["User-Agent"] == requests.utils.default_user_agent()

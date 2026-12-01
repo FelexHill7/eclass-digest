@@ -20,7 +20,7 @@ from .collect import Digest, collect
 from .config import Config, load_config
 from .files import process_files
 from .google_auth import load_credentials
-from .moodle import Moodle, MoodleError
+from .moodle import FirewallBlocked, Moodle, MoodleError
 from .state import State, empty_seen, run_lock
 
 log = logging.getLogger("eclass_digest")
@@ -106,6 +106,9 @@ def main(argv: list[str] | None = None) -> int:
     except TimeoutError as e:
         log.error("Skipping this run: %s", e)
         return 4
+    except FirewallBlocked as e:
+        log.error("%s. Nothing was sent; the next scheduled run will try again", e)
+        return 5
     except Exception:
         # Scheduled runs have no console, so make sure a crash ends up in the log file.
         log.exception("The %s run crashed", args.mode)
